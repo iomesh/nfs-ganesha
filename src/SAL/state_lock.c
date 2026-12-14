@@ -3334,8 +3334,8 @@ void state_nfs4_owner_unlock_all(state_owner_t *owner)
 			LogCrit(COMPONENT_STATE, "state_unlock failed %s",
 				state_err_str(status));
 			errcnt++;
-		} else if (status == STATE_SUCCESS) {
-			/* Delete the state_t */
+		} else {
+			/* Drop local state even if the file is gone. */
 			state_del(state);
 		}
 

@@ -669,6 +669,7 @@ nfsstat3 nfs3_Errno_state(state_status_t error)
 bool state_unlock_err_ok(state_status_t status)
 {
 	return status == STATE_SUCCESS ||
+	       status == STATE_NOT_FOUND ||
 	       status == STATE_ESTALE;
 }
 
