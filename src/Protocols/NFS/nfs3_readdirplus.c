@@ -395,7 +395,8 @@ int nfs3_readdirplus(nfs_arg_t *arg, struct svc_req *req, nfs_res_t *res)
 		resok->reply.entries = NULL;
 	}
 
-	nfs_SetPostOpAttr(dir_obj, &resok->dir_attributes, &attrs_dir);
+	/* READDIR may have updated the directory atime since we fetched attrs_dir. */
+	nfs_SetPostOpAttr(dir_obj, &resok->dir_attributes, NULL);
 
 	memcpy(resok->cookieverf, cookie_verifier, sizeof(cookieverf3));
 
