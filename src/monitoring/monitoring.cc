@@ -22,13 +22,19 @@
 
 #include <unistd.h>
 
+#include <array>
+#include <atomic>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
 
 #include "prometheus/counter.h"
 #include "prometheus/exposer.h"
@@ -39,6 +45,8 @@
 #include "monitoring.h"
 #include "nfs_convert.h"
 #include "log.h"
+#include "client_mgr.h"
+#include "export_mgr.h"
 
 #include "monitoring_internal.h"
 
@@ -281,6 +289,8 @@ class SimpleMap {
         std::map<K, T> map_;
 };
 
+static std::atomic<uint64_t> exportLabelGeneration{1};
+
 static SimpleMap<export_id_t, std::string> exportLabels([](const export_id_t& export_id){
     std::ostringstream ss;
     ss << "export_id=" << export_id;
@@ -304,78 +314,362 @@ static SimpleMap<in_addr_t, std::string> ip2str([](const in_addr_t& ip_addr){
 std::unique_ptr<prometheus::Exposer> exposer;
 std::shared_ptr<prometheus::Registry> registry;
 
-static std::string trimIPv6Prefix(const std::string& input) {
-  const std::string prefix("::ffff:");
-  if (input.find(prefix) == 0) {
-    return input.substr(prefix.size());
-  }
-  return input;
+static const char *trimIPv6Prefix(const char *input) {
+  static constexpr char prefix[] = "::ffff:";
+  constexpr size_t prefixSize = sizeof(prefix) - 1;
+  return strncmp(input, prefix, prefixSize) == 0 ? input + prefixSize : input;
 }
 
 static void toLowerCase(std::string &s) {
   transform(s.begin(), s.end(), s.begin(), ::tolower);
 }
 
-static void observeNfsRequest(const char *operation,
-                              const nsecs_elapsed_t request_time,
-                              const char *version,
-                              const char *statusLabel,
-                              const export_id_t export_id,
-                              const char *fullpath,
-                              const in_addr_t service_ip,
-                              const char *client_ip) {
-  const double latency_ms = (double)request_time / NS_PER_MSEC;
-  std::string operationLowerCase = std::string(operation);
-  toLowerCase(operationLowerCase);
-  if (client_ip != NULL) {
-    std::string client(client_ip);
-    int64_t epoch =
-        std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-    client = trimIPv6Prefix(client);
-    metrics->clientRequestsTotal
-        .Add({{kClient, client},
-              {kOperation, operationLowerCase}})
-        .Increment();
-    std::string server_ip = ip2str.GetOrInsert(service_ip);
-    if (export_id != 0 && fullpath != NULL && strlen(fullpath) > 1
-        && !server_ip.empty()) {
-      metrics->lastClientUpdate
-          .Add({{kClient, client},
-                {kServer, server_ip},
-                {kExport, std::to_string(export_id)},
-                {kExportName, fullpath + 1}, // skip the beginning '/'
-                {kVersion, version}})
-          .Set(epoch);
+// The registry owns each metric for the lifetime of the monitoring subsystem.
+// Only registering a new handle requires the owner's mutex.
+template<class T, class Create>
+static T &GetOrRegister(std::atomic<T *> &slot, std::mutex &registration,
+                        Create create) {
+  auto *entry = slot.load(std::memory_order_acquire);
+  if (entry == nullptr) {
+    std::lock_guard<std::mutex> lock(registration);
+    entry = slot.load(std::memory_order_relaxed);
+    if (entry == nullptr) {
+      entry = create();
+      slot.store(entry, std::memory_order_release);
     }
   }
-  metrics->errorsByVersionOperationStatus
-      .Add({{kVersion, version},
-            {kOperation, operationLowerCase},
-            {kStatus, statusLabel}})
-      .Increment();
+  return *entry;
+}
 
-  // Observe metrics.
-  metrics->requestsTotalByOperation
-    .Add({{kOperation, operationLowerCase}})
-    .Increment();
-  metrics->latencyByOperation
-    .Add({{kOperation, operationLowerCase}}, latencyBuckets)
-    .Observe(latency_ms);
+template<class T, size_t N>
+static void InitSlots(std::array<std::atomic<T *>, N> &slots) {
+  for (auto &slot : slots) {
+    slot.store(nullptr, std::memory_order_relaxed);
+  }
+}
 
-  if (export_id == 0) {
-    return;
+// Only the small aggregate handles are owned by the cache, not their metrics.
+template<class T, size_t N>
+static void DeleteOwnedSlots(std::array<std::atomic<T *>, N> &slots) {
+  for (auto &slot : slots) {
+    delete slot.load(std::memory_order_relaxed);
+  }
+}
+
+// Protocol operation numbers are finite. Cache the common, non-client metrics
+// per worker, and keep the client/export-specific handles with their owners.
+static constexpr size_t nfs3OperationSlots = NFSPROC3_COMMIT + 1;
+static constexpr size_t requestOperationSlots = nfs3OperationSlots + NFS4_OP_LAST_ONE;
+static constexpr size_t ioOperationSlots = 2;
+
+struct NfsOperationMetrics {
+  std::string operation;
+  prometheus::Counter *requests = nullptr;
+  prometheus::Histogram *latency = nullptr;
+  std::map<std::pair<std::string_view, std::string_view>, prometheus::Counter *> errors;
+};
+
+static NfsOperationMetrics &GetOperationMetrics(size_t slot, const char *operation) {
+  static thread_local std::array<NfsOperationMetrics, requestOperationSlots> cache;
+  auto &entry = cache[slot];
+  if (entry.requests == nullptr) {
+    entry.operation = operation;
+    toLowerCase(entry.operation);
+    auto *requests = &metrics->requestsTotalByOperation.Add({{kOperation, entry.operation}});
+    entry.latency = &metrics->latencyByOperation.Add({{kOperation, entry.operation}}, latencyBuckets);
+    entry.requests = requests;
+  }
+  return entry;
+}
+
+struct ClientIoMetrics {
+  prometheus::Counter *received;
+  prometheus::Counter *sent;
+};
+
+using UpdateKey = std::tuple<in_addr_t, export_id_t, std::string, std::string>;
+struct UpdateGauge {
+  const UpdateKey *key;
+  prometheus::Gauge *gauge;
+};
+
+struct ClientMetricHandles {
+  explicit ClientMetricHandles(const char *address) : label(trimIPv6Prefix(address)) {
+    InitSlots(requests);
+    InitSlots(io);
+  }
+  ~ClientMetricHandles() {
+    DeleteOwnedSlots(io);
+  }
+  const std::string label;
+  std::mutex registration;
+  std::array<std::atomic<prometheus::Counter *>, requestOperationSlots> requests;
+  std::array<std::atomic<ClientIoMetrics *>, ioOperationSlots> io;
+  std::map<UpdateKey, std::unique_ptr<UpdateGauge>> updates;
+  std::atomic<UpdateGauge *> lastUpdate{nullptr};
+};
+
+static ClientMetricHandles &GetClientMetrics(struct gsh_client *client) {
+  if (client == nullptr) {
+    // The NFS statistics callers historically use an empty label for unknown clients.
+    static ClientMetricHandles unknown("");
+    return unknown;
+  }
+  return *static_cast<ClientMetricHandles *>(client->monitoring_metrics);
+}
+
+static prometheus::Counter &ClientRequestCounter(ClientMetricHandles &client,
+                                                 size_t slot,
+                                                 const std::string &operation) {
+  return GetOrRegister(client.requests[slot], client.registration, [&] {
+    return &metrics->clientRequestsTotal.Add({{kClient, client.label},
+                                             {kOperation, operation}});
+  });
+}
+
+static prometheus::Gauge &ClientUpdateGauge(ClientMetricHandles &client,
+                                            in_addr_t server, export_id_t exportId,
+                                            const char *path, const char *version) {
+  auto *cached = client.lastUpdate.load(std::memory_order_acquire);
+  if (cached != nullptr && std::get<0>(*cached->key) == server &&
+      std::get<1>(*cached->key) == exportId && std::get<2>(*cached->key) == path &&
+      std::get<3>(*cached->key) == version) {
+    return *cached->gauge;
+  }
+  std::lock_guard<std::mutex> lock(client.registration);
+  UpdateKey key{server, exportId, path, version};
+  auto found = client.updates.find(key);
+  if (found == client.updates.end()) {
+    auto &gauge = metrics->lastClientUpdate.Add({
+        {kClient, client.label}, {kServer, ip2str.GetOrInsert(server)},
+        {kExport, std::to_string(exportId)}, {kExportName, path}, {kVersion, version}});
+    found = client.updates.emplace(std::move(key), std::make_unique<UpdateGauge>()).first;
+    found->second->key = &found->first;
+    found->second->gauge = &gauge;
+  }
+  cached = found->second.get();
+  client.lastUpdate.store(cached, std::memory_order_release);
+  return *cached->gauge;
+}
+
+static const char *IoOperation(bool is_write) {
+  return is_write ? "write" : "read";
+}
+
+static ClientIoMetrics &GetClientIoMetrics(ClientMetricHandles &client, bool is_write) {
+  return GetOrRegister(client.io[is_write], client.registration, [&] {
+    const prometheus::Labels labels{{kClient, client.label}, {kOperation, IoOperation(is_write)}};
+    return new ClientIoMetrics{
+        &metrics->clientBytesReceivedTotal.Add(labels),
+        &metrics->clientBytesSentTotal.Add(labels)};
+  });
+}
+
+struct IoMetrics {
+  prometheus::Counter *received;
+  prometheus::Counter *sent;
+  prometheus::Histogram *requestSize;
+  prometheus::Histogram *responseSize;
+};
+
+static IoMetrics RegisterIoMetrics(bool is_write, const std::string *exportLabel) {
+  prometheus::Labels labels{{kOperation, IoOperation(is_write)}};
+  if (exportLabel == nullptr) {
+    return {&metrics->bytesReceivedTotalByOperation.Add(labels),
+            &metrics->bytesSentTotalByOperation.Add(labels),
+            &metrics->requestSizeByOperation.Add(labels, requestSizeBuckets),
+            &metrics->responseSizeByOperation.Add(labels, requestSizeBuckets)};
+  }
+  labels.emplace(kExport, *exportLabel);
+  return {&metrics->bytesReceivedTotalByOperationExport.Add(labels),
+          &metrics->bytesSentTotalByOperationExport.Add(labels),
+          &metrics->requestSizeByOperationExport.Add(labels, requestSizeBuckets),
+          &metrics->responseSizeByOperationExport.Add(labels, requestSizeBuckets)};
+}
+
+static IoMetrics &GetIoMetrics(bool is_write) {
+  if (is_write) {
+    static IoMetrics write = RegisterIoMetrics(true, nullptr);
+    return write;
+  }
+  static IoMetrics read = RegisterIoMetrics(false, nullptr);
+  return read;
+}
+
+static void ObserveIo(IoMetrics &handles, size_t bytes_received, size_t bytes_sent,
+                      size_t bytes_requested) {
+  handles.received->Increment(bytes_received);
+  handles.sent->Increment(bytes_sent);
+  handles.requestSize->Observe(bytes_requested);
+  handles.responseSize->Observe(bytes_sent);
+}
+
+// Currently MDCACHE reports getattr and lookup. Give those operations fixed
+// slots while still accepting other operation labels through the same API.
+class MdcacheMetricHandles {
+ public:
+  MdcacheMetricHandles() {
+    InitSlots(common);
   }
 
-  // Observe metrics, by export.
-  const std::string exportLabel = GetExportLabel(export_id);
-  metrics->requestsTotalByOperationExport
-    .Add({{kOperation, operationLowerCase}, {kExport, exportLabel}})
-    .Increment();
-  metrics->latencyByOperationExport
-    .Add({{kOperation, operationLowerCase},
-          {kExport, exportLabel}}, latencyBuckets)
-    .Observe(latency_ms);
+  prometheus::Counter &Get(const char *operation, bool miss,
+                           prometheus::Family<prometheus::Counter> &family,
+                           const std::string *exportLabel) {
+    auto create = [&] {
+      if (exportLabel != nullptr) {
+        return &family.Add({{kOperation, operation}, {kExport, *exportLabel}});
+      }
+      return &family.Add({{kOperation, operation}});
+    };
+    if (strcmp(operation, "getattr") == 0) {
+      return GetOrRegister(common[miss], registration, create);
+    }
+    if (strcmp(operation, "lookup") == 0) {
+      return GetOrRegister(common[2 + miss], registration, create);
+    }
+    std::lock_guard<std::mutex> lock(registration);
+    auto key = std::make_pair(std::string(operation), miss);
+    auto found = other.find(key);
+    if (found == other.end()) {
+      found = other.emplace(std::move(key), create()).first;
+    }
+    return *found->second;
+  }
+
+ private:
+  std::mutex registration;
+  std::array<std::atomic<prometheus::Counter *>, 4> common;
+  std::map<std::pair<std::string, bool>, prometheus::Counter *> other;
+};
+
+struct ExportOperationMetrics {
+  prometheus::Counter *requests;
+  prometheus::Histogram *latency;
+};
+
+struct ExportLabelMetrics {
+  explicit ExportLabelMetrics(std::string value) : label(std::move(value)) {
+    InitSlots(operations);
+    InitSlots(io);
+  }
+  ~ExportLabelMetrics() {
+    DeleteOwnedSlots(operations);
+    DeleteOwnedSlots(io);
+  }
+  const std::string label;
+  std::array<std::atomic<ExportOperationMetrics *>, requestOperationSlots> operations;
+  std::array<std::atomic<IoMetrics *>, ioOperationSlots> io;
+  MdcacheMetricHandles mdcache;
+};
+
+struct ExportMetricHandles {
+  std::mutex registration;
+  std::map<std::string, std::unique_ptr<ExportLabelMetrics>> labels;
+  std::atomic<ExportLabelMetrics *> current{nullptr};
+  std::atomic<uint64_t> generation{0};
+};
+
+static ExportMetricHandles &GetExportMetrics(struct gsh_export *exp, export_id_t exportId) {
+  if (exp != nullptr && exp->export_id == exportId) {
+    return *static_cast<ExportMetricHandles *>(exp->monitoring_metrics);
+  }
+  // A request may carry a FSAL export ID without a matching gsh_export.
+  // Keep handles for those IDs in a shared cache instead of registering on each request.
+  static SimpleMap<export_id_t, std::shared_ptr<ExportMetricHandles>> fallback(
+      [](const export_id_t &) { return std::make_shared<ExportMetricHandles>(); });
+  return *fallback.GetOrInsert(exportId);
+}
+
+static ExportLabelMetrics &GetExportLabelMetrics(ExportMetricHandles &exportMetrics,
+                                                export_id_t exportId) {
+  const uint64_t generation = exportLabelGeneration.load(std::memory_order_acquire);
+  const uint64_t observed = exportMetrics.generation.load(std::memory_order_acquire);
+  auto *label = exportMetrics.current.load(std::memory_order_acquire);
+  if (label == nullptr || observed != generation) {
+    std::lock_guard<std::mutex> lock(exportMetrics.registration);
+    const uint64_t latest = exportLabelGeneration.load(std::memory_order_acquire);
+    if (exportMetrics.current.load(std::memory_order_relaxed) == nullptr ||
+        exportMetrics.generation.load(std::memory_order_relaxed) != latest) {
+      const std::string name = GetExportLabel(exportId);
+      auto &entry = exportMetrics.labels[name];
+      if (!entry) {
+        entry = std::make_unique<ExportLabelMetrics>(name);
+      }
+      // Older label series remain registered, and in-flight users may still
+      // hold their handles. Release the cache entries with the export owner.
+      exportMetrics.current.store(entry.get(), std::memory_order_release);
+      exportMetrics.generation.store(latest, std::memory_order_release);
+    }
+    label = exportMetrics.current.load(std::memory_order_relaxed);
+  }
+  return *label;
+}
+
+static ExportOperationMetrics &ExportRequestMetrics(ExportMetricHandles &exportMetrics,
+                                                    export_id_t exportId, size_t slot,
+                                                    const std::string &operation) {
+  auto &label = GetExportLabelMetrics(exportMetrics, exportId);
+  return GetOrRegister(label.operations[slot], exportMetrics.registration, [&] {
+    const prometheus::Labels labels{{kOperation, operation}, {kExport, label.label}};
+    return new ExportOperationMetrics{
+        &metrics->requestsTotalByOperationExport.Add(labels),
+        &metrics->latencyByOperationExport.Add(labels, latencyBuckets)};
+  });
+}
+
+static IoMetrics &GetExportIoMetrics(ExportMetricHandles &exportMetrics, export_id_t exportId,
+                                    bool is_write) {
+  auto &label = GetExportLabelMetrics(exportMetrics, exportId);
+  return GetOrRegister(label.io[is_write], exportMetrics.registration, [&] {
+    return new IoMetrics(RegisterIoMetrics(is_write, &label.label));
+  });
+}
+
+static void RecordMdcacheMetrics(const char *operation, export_id_t export_id,
+                                 struct gsh_export *exp, bool miss) {
+  static MdcacheMetricHandles total;
+  auto &family = miss ? metrics->mdcacheCacheMissesTotal : metrics->mdcacheCacheHitsTotal;
+  total.Get(operation, miss, family, nullptr).Increment();
+  if (export_id != 0) {
+    auto &exportMetrics = GetExportMetrics(exp, export_id);
+    auto &label = GetExportLabelMetrics(exportMetrics, export_id);
+    auto &byExport = miss ? metrics->mdcacheCacheMissesByExportTotal : metrics->mdcacheCacheHitsByExportTotal;
+    label.mdcache.Get(operation, miss, byExport, &label.label).Increment();
+  }
+}
+
+static void observeNfsRequest(size_t slot, const char *operation,
+                              const nsecs_elapsed_t request_time,
+                              const char *version, const char *statusLabel,
+                              export_id_t export_id, const char *fullpath,
+                              in_addr_t service_ip, struct gsh_client *client,
+                              struct gsh_export *exp) {
+  const double latency_ms = static_cast<double>(request_time) / NS_PER_MSEC;
+  auto &operationMetrics = GetOperationMetrics(slot, operation);
+  auto &clientMetrics = GetClientMetrics(client);
+  ClientRequestCounter(clientMetrics, slot, operationMetrics.operation).Increment();
+  if (export_id != 0 && fullpath != nullptr && strlen(fullpath) > 1) {
+    const int64_t epoch = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    ClientUpdateGauge(clientMetrics, service_ip, export_id, fullpath + 1, version).Set(epoch);
+  }
+
+  auto key = std::make_pair(std::string_view(version), std::string_view(statusLabel));
+  auto found = operationMetrics.errors.find(key);
+  if (found == operationMetrics.errors.end()) {
+    auto &counter = metrics->errorsByVersionOperationStatus.Add(
+        {{kVersion, version}, {kOperation, operationMetrics.operation}, {kStatus, statusLabel}});
+    found = operationMetrics.errors.emplace(key, &counter).first;
+  }
+  found->second->Increment();
+  operationMetrics.requests->Increment();
+  operationMetrics.latency->Observe(latency_ms);
+  if (export_id != 0) {
+    auto &exportMetrics = GetExportMetrics(exp, export_id);
+    auto &handles = ExportRequestMetrics(exportMetrics, export_id, slot, operationMetrics.operation);
+    handles.requests->Increment();
+    handles.latency->Observe(latency_ms);
+  }
 }
 
 /*
@@ -384,9 +678,28 @@ static void observeNfsRequest(const char *operation,
 
 extern "C" {
 
+void monitoring_client_metrics_init(struct gsh_client *client) {
+  client->monitoring_metrics = new ClientMetricHandles(client->hostaddr_str);
+}
+
+void monitoring_client_metrics_release(struct gsh_client *client) {
+  delete static_cast<ClientMetricHandles *>(client->monitoring_metrics);
+  client->monitoring_metrics = nullptr;
+}
+
+void monitoring_export_metrics_init(struct gsh_export *exp) {
+  exp->monitoring_metrics = new ExportMetricHandles;
+}
+
+void monitoring_export_metrics_release(struct gsh_export *exp) {
+  delete static_cast<ExportMetricHandles *>(exp->monitoring_metrics);
+  exp->monitoring_metrics = nullptr;
+}
+
 void monitoring_register_export_label(const export_id_t export_id,
                                       const char *label) {
   exportLabels.InsertOrUpdate(export_id, std::string(label));
+  exportLabelGeneration.fetch_add(1, std::memory_order_release);
 }
 
 void monitoring_init(const uint16_t port) {
@@ -411,15 +724,17 @@ void monitoring_nfs3_request(const uint32_t proc,
                              const export_id_t export_id,
                              const char *fullpath,
                              const in_addr_t service_ip,
-                             const char *client_ip) {
+                             struct gsh_client *client,
+                             struct gsh_export *exp) {
   const char *version = "NFSv3";
   const char *operation = nfsproc3_to_str(proc);
   const char *statusLabel = result == NFS_REQ_OK ?
     nfsstat3_to_str(status) :
     nfs_req_result_to_str(result);
 
-  observeNfsRequest(operation, request_time, version, statusLabel, export_id,
-          fullpath, service_ip, client_ip);
+  const size_t slot = proc <= NFSPROC3_COMMIT ? proc : 0;
+  observeNfsRequest(slot, operation, request_time, version, statusLabel, export_id,
+                    fullpath, service_ip, client, exp);
 }
 
 static const char *nfsversion4_to_str(uint32_t minorversion) {
@@ -442,12 +757,14 @@ void monitoring_nfs4_request(const uint32_t op,
                              const export_id_t export_id,
                              const char *fullpath,
                              const in_addr_t service_ip,
-                             const char *client_ip) {
+                             struct gsh_client *client,
+                             struct gsh_export *exp) {
   const char *operation = nfsop4_to_str(op);
   const char *version = nfsversion4_to_str(minor_version);
   const char *statusLabel = nfsstat4_to_str(status);
-  observeNfsRequest(operation, request_time, version, statusLabel, export_id,
-                    fullpath, service_ip, client_ip);
+  const size_t slot = nfs3OperationSlots + (op < NFS4_OP_LAST_ONE ? op : 0);
+  observeNfsRequest(slot, operation, request_time, version, statusLabel, export_id,
+                    fullpath, service_ip, client, exp);
 }
 
 void monitoring_nfs_io(const size_t bytes_requested,
@@ -455,100 +772,64 @@ void monitoring_nfs_io(const size_t bytes_requested,
                        const bool success,
                        const bool is_write,
                        const export_id_t export_id,
-                       const char *client_ip) {
-  const std::string operation(is_write ? "write" : "read");
+                       struct gsh_client *client,
+                       struct gsh_export *exp) {
   const size_t bytes_received = (is_write ? 0 : bytes_transferred);
   const size_t bytes_sent = (is_write ? bytes_transferred : 0);
-  if (client_ip != NULL) {
-    std::string client(client_ip);
-    client = trimIPv6Prefix(client);
-    metrics->clientBytesReceivedTotal
-        .Add({{kClient, client},
-              {kOperation, operation}})
-        .Increment(bytes_received);
-    metrics->clientBytesSentTotal
-        .Add({{kClient, client},
-              {kOperation, operation}})
-        .Increment(bytes_sent);
-  }
+  auto &clientIo = GetClientIoMetrics(GetClientMetrics(client), is_write);
+  clientIo.received->Increment(bytes_received);
+  clientIo.sent->Increment(bytes_sent);
 
-  // Observe metrics.
-  metrics->bytesReceivedTotalByOperation
-    .Add({{kOperation, operation}})
-    .Increment(bytes_received);
-  metrics->bytesSentTotalByOperation
-    .Add({{kOperation, operation}})
-    .Increment(bytes_sent);
-  metrics->requestSizeByOperation
-    .Add({{kOperation, operation}}, requestSizeBuckets)
-    .Observe(bytes_requested);
-  metrics->responseSizeByOperation
-    .Add({{kOperation, operation}}, requestSizeBuckets)
-    .Observe(bytes_sent);
+  ObserveIo(GetIoMetrics(is_write), bytes_received, bytes_sent, bytes_requested);
 
   // Ignore export id 0. It's never used for actual exports, but can happen
   // during the setup phase, or when the export id is unknown.
-  if (export_id == 0) return;
-
-  // Observe by export metrics.
-  const std::string exportLabel = GetExportLabel(export_id);
-  metrics->bytesReceivedTotalByOperationExport
-    .Add({{kOperation, operation}, {kExport, exportLabel}})
-    .Increment(bytes_received);
-  metrics->bytesSentTotalByOperationExport
-    .Add({{kOperation, operation}, {kExport, exportLabel}})
-    .Increment(bytes_sent);
-  metrics->requestSizeByOperationExport
-    .Add({{kOperation, operation}, {kExport, exportLabel}},
-         requestSizeBuckets)
-    .Observe(bytes_requested);
-  metrics->responseSizeByOperationExport
-    .Add({{kOperation, operation}, {kExport, exportLabel}},
-         requestSizeBuckets)
-    .Observe(bytes_sent);
+  if (export_id != 0) {
+    auto &exportMetrics = GetExportMetrics(exp, export_id);
+    ObserveIo(GetExportIoMetrics(exportMetrics, export_id, is_write),
+              bytes_received, bytes_sent, bytes_requested);
+  }
 }
 
 void monitoring_mdcache_cache_hit(const char *operation,
-                                  const export_id_t export_id) {
-  metrics->mdcacheCacheHitsTotal.Add({{kOperation, operation}}).Increment();
-  if (export_id != 0) {
-    const std::string exportLabel = GetExportLabel(export_id);
-    metrics->mdcacheCacheHitsByExportTotal
-            .Add({{kExport, exportLabel},
-                  {kOperation, operation}})
-        .Increment();
-  }
+                                  const export_id_t export_id,
+                                  struct gsh_export *exp) {
+  RecordMdcacheMetrics(operation, export_id, exp, false);
 }
 
 void monitoring_mdcache_cache_miss(const char *operation,
-                                   const export_id_t export_id) {
-  metrics->mdcacheCacheMissesTotal
-      .Add({{kOperation, operation}})
-      .Increment();
-  if (export_id != 0) {
-    metrics->mdcacheCacheMissesByExportTotal
-        .Add({{kExport, GetExportLabel(export_id)},
-              {kOperation, operation}})
-        .Increment();
-  }
+                                   const export_id_t export_id,
+                                   struct gsh_export *exp) {
+  RecordMdcacheMetrics(operation, export_id, exp, true);
 }
 
 void monitoring_rpc_received() {
-  metrics->rpcsReceivedTotal.Add({}).Increment();
+  static auto &counter = metrics->rpcsReceivedTotal.Add({});
+  counter.Increment();
 }
 
 void monitoring_rpc_completed() {
-  metrics->rpcsCompletedTotal.Add({}).Increment();
+  static auto &counter = metrics->rpcsCompletedTotal.Add({});
+  counter.Increment();
 }
 
 void monitoring_rpcs_in_flight(const uint64_t value) {
-  metrics->rpcsInFlight.Add({}).Set(value);
+  static auto &gauge = metrics->rpcsInFlight.Add({});
+  gauge.Set(value);
 }
 
 void monitoring_service_ip_rpcs_in_flight(const in_addr_t service_ipaddr,
 					  const uint64_t value) {
-  std::string service_ip = ip2str.GetOrInsert(service_ipaddr);
-  metrics->rpcsInFlight.Add({{kServer, service_ip}}).Set(value);
+  static SimpleMap<in_addr_t, prometheus::Gauge *> gauges([](const in_addr_t &address) {
+    return &metrics->rpcsInFlight.Add({{kServer, ip2str.GetOrInsert(address)}});
+  });
+  static thread_local in_addr_t cachedAddress = 0;
+  static thread_local prometheus::Gauge *gauge = nullptr;
+  if (gauge == nullptr || cachedAddress != service_ipaddr) {
+    gauge = gauges.GetOrInsert(service_ipaddr);
+    cachedAddress = service_ipaddr;
+  }
+  gauge->Set(value);
 }
 
 }  // extern "C"
